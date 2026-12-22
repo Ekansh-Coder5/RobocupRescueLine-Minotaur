@@ -1,9 +1,11 @@
 """
 Intersection + green-dot test (standalone, does not use the other robot files).
 
-On the Pi:      python cross_test.py
+On the Pi:      python green-test-neu.py
+Live mode configures servo IDs 1-4 as wheels. Verify wheel IDs before use.
 On a PC/Pi with a picture (no robot needed):
-                python cross_test.py photo.png
+                python green-test-neu.py photo.png [--panel]
+Use --panel only for a screenshot with an inset solid-background drawing.
 
 How it works, every camera frame:
  1. Split the frame into WHITE areas separated by the black line.
@@ -23,10 +25,11 @@ How it works, every camera frame:
       no green, T junction -> near the junction, the blue/red area WITHOUT a
                               corner is the straight side; keep black next to it
       no green, X cross    -> keep the straight line, delete the side arms
+    Expand regions by the measured tape width. At a four-region X, retain
+    tape shared by the incoming or outgoing region pair.
  5. Follow what is left of the black line with a simple P controller.
 """
 import os
-import sys
 import time
 import threading
 import numpy as np
@@ -63,7 +66,7 @@ GREEN_EXPAND = 25              # px each green is grown by for the double-green 
 DOUBLE_GREEN_TRIGGER_Y = 0.55  # U-turn once both greens are below this fraction of frame height
 
 # ---- Keeping / deleting black ----
-KEEP_EXPAND = 30               # px; a bit more than the line width in the camera image
+KEEP_EXPAND = 30               # fallback for missing width samples or ambiguous X crossings
 
 # ---- Corner test (T junction without green) ----
 CORNER_CIRCLE_RADIUS = 45      # px around the junction centre
@@ -374,14 +377,45 @@ def corners_near(area_mask, center, radius):
     return corners
 
 
+def expansion_radius(black):
+    """Measure tape across its medial ridges, excluding the widest junction pixels."""
+    depth = cv2.distanceTransform(black, cv2.DIST_L2, 5)
+    ridges = (depth >= cv2.dilate(depth, KERNEL3)) & (depth >= 2)
+    samples = depth[ridges]
+    if not samples.size:
+        return KEEP_EXPAND
+    # Radius of the grown white region should span one entire tape width.
+    return int(np.ceil(2 * np.percentile(samples, 88))) + 1
+
+
+def grow_region(labels, region, radius):
+    """Euclidean dilation of the actual irregular region, including slanted edges."""
+    distance = cv2.distanceTransform((labels != region).astype(np.uint8), cv2.DIST_L2, 5)
+    return distance <= radius
+
+
 def keep_near(black, labels, ids):
-    """Keep only the black pixels within KEEP_EXPAND of the given white areas."""
-    keep = np.isin(labels, ids).astype(np.uint8) * 255
-    keep = cv2.dilate(keep, disk(KEEP_EXPAND))
-    return cv2.bitwise_and(black, keep)
+    """Keep just the detected tape bordering the selected white region."""
+    radius = expansion_radius(black)
+    keep = np.zeros(black.shape, dtype=bool)
+    for region in ids:
+        keep |= grow_region(labels, region, radius)
+    return np.where(keep, black, 0).astype(np.uint8)
 
 
 def straight_through_x(black, labels, blue_id, red_id, yellow_ids):
+    """Preserve tape shared by the incoming pair or by the outgoing pair."""
+    if len(yellow_ids) != 2:
+        return original_straight_through_x(black, labels, blue_id, red_id, yellow_ids)
+    # A pair of grown regions must overlap across the whole tape. Allow
+    # a little extra reach for perspective and the acute corner of a skew X.
+    radius = 1.15 * expansion_radius(black)
+    incoming = grow_region(labels, blue_id, radius) & grow_region(labels, red_id, radius)
+    outgoing = grow_region(labels, yellow_ids[0], radius) & grow_region(labels, yellow_ids[1], radius)
+    return np.where(incoming | outgoing, black, 0).astype(np.uint8)
+
+
+def original_straight_through_x(black, labels, blue_id, red_id, yellow_ids):
     """X cross, no green: keep the line we came on (between blue and red) and the
     line straight ahead (between yellow areas). Delete the side arms, which sit
     between a yellow area and the blue or red area: for an arm pixel, the distance
@@ -562,13 +596,28 @@ def show(debug):
 
 
 # ==================== RUN ====================
-def run_on_image(path):
+def panel_bounds(frame):
+    """Optional screenshot helper, never used on normal camera frames."""
+    nonwhite = (frame.min(axis=2) < 245).astype(np.uint8)
+    _, _, stats, _ = cv2.connectedComponentsWithStats(nonwhite)
+    if len(stats) < 2:
+        raise ValueError("No inset panel detected")
+    x, y, w, h, area = max(stats[1:], key=lambda s: s[4])
+    if area < 0.8 * w * h or w*h < 0.4*frame.shape[0]*frame.shape[1]:
+        raise ValueError("No solid-background inset panel. Omit --panel for a camera frame.")
+    return x, y, w, h
+
+
+def run_on_image(path, panel=False):
     """Test the algorithm on a picture: no camera or motors needed.
     Runs it several times so green scores have time to build up."""
     frame = cv2.imread(path)
     if frame is None:
         print(f"Could not read {path}")
         return
+    if panel:
+        x, y, w, h = panel_bounds(frame)
+        frame = frame[y:y+h, x:x+w]
     frame = cv2.resize(frame, FRAME_SIZE)
     state = {"tracker": GreenTracker()}
     for _ in range(GREEN_CONFIRM_SCORE // GREEN_SCORE_UP + 1):
@@ -630,7 +679,14 @@ def main():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1:
-        run_on_image(sys.argv[1])
+    import argparse
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("image", nargs="?", help="Run offline on one image")
+    parser.add_argument("--panel", action="store_true", help="Isolate a drawing in a bordered screenshot")
+    args = parser.parse_args()
+    if args.panel and not args.image:
+        parser.error("--panel requires an image path")
+    if args.image:
+        run_on_image(args.image, args.panel)
     else:
         main()
